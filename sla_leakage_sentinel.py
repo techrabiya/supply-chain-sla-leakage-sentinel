@@ -156,4 +156,148 @@ def run_sla_sentinel_pipeline(
 
     breach_only = [r for r in filtered_verified if r["sla_breach"]]
     total_breach_delay_days = sum(r["breach_days"] for r in breach_only)
-    total_affected_amount = round(sum(r["order_amount"] for r in breach_only if r["order_amount"] is
+    total_affected_amount = round(
+        sum(r["order_amount"] for r in breach_only if r["order_amount"] is not None),
+        2,
+    )
+    aggregate_leakage_risk_score = round(sum(r["leakage_risk_score"] for r in breach_only), 2)
+
+    by_merchant: Dict[str, List[Dict[str, Any]]] = {}
+    for row in filtered_verified:
+        by_merchant.setdefault(row["merchant_name"], []).append(row)
+
+    streak_rows: List[Dict[str, Any]] = []
+    for merchant, m_rows in by_merchant.items():
+        m_rows_sorted = sorted(m_rows, key=lambda x: x["_order_date_obj"])
+        current_streak: List[Dict[str, Any]] = []
+
+        def _flush_streak(seg: List[Dict[str, Any]]) -> None:
+            if not seg:
+                return
+            streak_rows.append({
+                "merchant_name": merchant,
+                "city": seg[0]["city"],
+                "streak_start_date": seg[0]["order_day"],
+                "streak_end_date": seg[-1]["order_day"],
+                "streak_days": len(seg),
+                "clean_orders_count": len(seg),
+                "clean_revenue": round(sum(x["order_amount"] for x in seg if x["order_amount"] is not None), 2),
+            })
+
+        for row in m_rows_sorted:
+            is_clean_day = (not row["sla_breach"]) and (row["payment_status"] == "SUCCESS")
+            if not is_clean_day:
+                _flush_streak(current_streak)
+                current_streak = []
+                continue
+
+            if not current_streak:
+                current_streak = [row]
+            else:
+                prev_date: dt.date = current_streak[-1]["_order_date_obj"]
+                curr_date: dt.date = row["_order_date_obj"]
+                if (curr_date - prev_date).days == 1:
+                    current_streak.append(row)
+                else:
+                    _flush_streak(current_streak)
+                    current_streak = [row]
+
+        _flush_streak(current_streak)
+
+    streak_rows.sort(
+        key=lambda x: (-x["streak_days"], -x["clean_revenue"], x["merchant_name"])
+    )
+
+    clean_verified_for_ui = [
+        {k: v for k, v in r.items() if k != "_order_date_obj"}
+        for r in filtered_verified
+    ]
+
+    result: Dict[str, Any] = {
+        "summary": {
+            "total_input_rows": len(raw_rows),
+            "verified_orders_count": len(clean_verified_for_ui),
+            "quarantined_orders_count": len(filtered_quarantined),
+            "sla_breach_orders_count": len(breach_only),
+            "total_breach_delay_days": total_breach_delay_days,
+            "total_affected_amount": total_affected_amount,
+            "leakage_risk_score": aggregate_leakage_risk_score,
+        },
+        "verified_orders": clean_verified_for_ui,
+        "quarantined_records": filtered_quarantined,
+        "clean_delivery_streaks": streak_rows,
+    }
+    return result
+
+
+def render_app() -> None:
+    if st is None:
+        return
+
+    st.set_page_config(page_title="Supply Chain SLA Leakage Sentinel", layout="wide")
+    st.title("Supply Chain SLA Leakage Sentinel")
+    st.caption("Order & Payment Quarantine, SLA Breach Leakage Score, and Consecutive Clean Delivery Streaks")
+
+    try:
+        uploaded_file = st.file_uploader("Upload Orders & Payments CSV", type=["csv"])
+        rows = _default_sample_rows()
+
+        if uploaded_file is not None:
+            if pd is None:
+                st.error("pandas is required to read uploaded CSV files.")
+            else:
+                df = pd.read_csv(uploaded_file)
+                rows = df.to_dict(orient="records")
+
+        all_cities = sorted({str(r.get("city") or "Unknown City").strip() or "Unknown City" for r in rows})
+        all_merchants = sorted({str(r.get("merchant_name") or "Unknown Merchant").strip() or "Unknown Merchant" for r in rows})
+
+        f_col1, f_col2 = st.columns(2)
+        with f_col1:
+            selected_city = st.selectbox("Filter by City", ["ALL"] + all_cities)
+        with f_col2:
+            selected_merchant = st.selectbox("Filter by Merchant", ["ALL"] + all_merchants)
+
+        output = run_sla_sentinel_pipeline(
+            rows=rows,
+            selected_city=selected_city,
+            selected_merchant=selected_merchant,
+        )
+        summary = output["summary"]
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Verified Orders", str(summary["verified_orders_count"]))
+        k2.metric("Quarantined Records", str(summary["quarantined_orders_count"]))
+        k3.metric("Total Breach Delay Days", str(summary["total_breach_delay_days"]))
+        k4.metric("Leakage Risk Score", str(summary["leakage_risk_score"]))
+
+        st.subheader("1. Clean Verified Orders & SLA Leakage")
+        st.dataframe(output["verified_orders"], use_container_width=True)
+
+        st.subheader("2. Quarantined Records")
+        st.dataframe(output["quarantined_records"], use_container_width=True)
+
+        st.subheader("3. Consecutive Clean Delivery Streaks")
+        st.dataframe(output["clean_delivery_streaks"], use_container_width=True)
+
+        st.subheader("Summary JSON")
+        st.json(summary)
+
+    except Exception as exc:
+        st.error(f"Error while processing SLA data: {exc}")
+
+
+def run_demo() -> Dict[str, Any]:
+    demo_output = run_sla_sentinel_pipeline()
+    print("=== Summary ===")
+    print(demo_output["summary"])
+    print("=== Clean Delivery Streaks ===")
+    print(demo_output["clean_delivery_streaks"])
+    return demo_output
+
+
+if st is not None:
+    render_app()
+
+if __name__ == "__main__":
+    run_demo()
